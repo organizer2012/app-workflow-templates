@@ -1,0 +1,182 @@
+name: Validate Pages build
+
+on:
+  workflow_call:
+    inputs:
+      pr_branch:
+        description: Branch of the pull request to validate
+        required: true
+        type: string
+      pr_sha:
+        description: Exact pull request commit to validate
+        required: true
+        type: string
+      base_branch:
+        description: Target branch used when locating and merging the pull request
+        required: false
+        type: string
+        default: main
+      merge_rules:
+        description: Newline-separated branch-prefix|allowed-file rules for automatic merging
+        required: false
+        type: string
+        default: ''
+      post_merge_branch_prefix:
+        description: Branch prefix that triggers a follow-up workflow after merge
+        required: false
+        type: string
+        default: ''
+      post_merge_workflow:
+        description: Optional workflow file to dispatch after a matching branch is merged
+        required: false
+        type: string
+        default: ''
+      post_merge_base_input:
+        description: Input name for the parent commit SHA passed to the follow-up workflow
+        required: false
+        type: string
+        default: base_sha
+      post_merge_head_input:
+        description: Input name for the merge commit SHA passed to the follow-up workflow
+        required: false
+        type: string
+        default: head_sha
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      head_branch: ${{ steps.pr.outputs.head_branch }}
+      head_sha: ${{ steps.pr.outputs.head_sha }}
+    steps:
+      - name: Validate pull request reference
+        id: pr
+        env:
+          PR_BRANCH: ${{ inputs.pr_branch }}
+          PR_SHA: ${{ inputs.pr_sha }}
+        run: |
+          if [[ -z "$PR_BRANCH" || ! "$PR_SHA" =~ ^[0-9a-fA-F]{40}([0-9a-fA-F]{24})?$ ]]; then
+            echo "::error::A pull request branch and valid commit SHA are required."
+            exit 1
+          fi
+          echo "head_branch=$PR_BRANCH" >> "$GITHUB_OUTPUT"
+          echo "head_sha=$PR_SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the exact pull request commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.pr.outputs.head_sha }}
+          persist-credentials: false
+
+      - name: Build with the GitHub Pages Jekyll builder
+        uses: actions/jekyll-build-pages@v1
+        with:
+          source: .
+          destination: ./_site
+        env:
+          JEKYLL_ENV: production
+
+  merge:
+    needs: build
+    if: needs.build.result == 'success' && inputs.merge_rules != ''
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Merge the exact validated pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_BRANCH: ${{ needs.build.outputs.head_branch }}
+          HEAD_SHA: ${{ needs.build.outputs.head_sha }}
+          MERGE_RULES: ${{ inputs.merge_rules }}
+          BASE_BRANCH: ${{ inputs.base_branch }}
+          POST_MERGE_BRANCH_PREFIX: ${{ inputs.post_merge_branch_prefix }}
+          POST_MERGE_WORKFLOW: ${{ inputs.post_merge_workflow }}
+          POST_MERGE_BASE_INPUT: ${{ inputs.post_merge_base_input }}
+          POST_MERGE_HEAD_INPUT: ${{ inputs.post_merge_head_input }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          branch_allowed=false
+          while IFS='|' read -r prefix path; do
+            [[ -z "$prefix" && -z "$path" ]] && continue
+            if [[ -z "$prefix" || -z "$path" ]]; then
+              echo "::error::Each merge rule must contain a branch prefix and file path separated by |."
+              exit 1
+            fi
+            if [[ "$HEAD_BRANCH" == "$prefix"* ]]; then
+              branch_allowed=true
+            fi
+          done <<< "$MERGE_RULES"
+
+          if [[ "$branch_allowed" != true ]]; then
+            echo "The validated branch does not match an automatic-merge rule."
+            exit 0
+          fi
+
+          pr_number="$(gh pr list \
+            --repo "$REPOSITORY" \
+            --state open \
+            --base "$BASE_BRANCH" \
+            --head "$HEAD_BRANCH" \
+            --limit 100 \
+            --json number,headRefName,headRefOid,headRepository \
+            | jq -r --arg branch "$HEAD_BRANCH" \
+              --arg sha "$HEAD_SHA" \
+              --arg repo "$REPOSITORY" \
+              '.[] | select(.headRefName == $branch and .headRefOid == $sha and .headRepository.nameWithOwner == $repo) | .number' \
+            | head -n 1)"
+
+          if [[ -z "$pr_number" ]]; then
+            echo "::error::No open same-repository pull request matches the validated commit."
+            exit 1
+          fi
+
+          changed_files="$(gh pr view "$pr_number" \
+            --repo "$REPOSITORY" \
+            --json files \
+            --jq '.files[].path')"
+
+          while IFS= read -r changed_file; do
+            file_allowed=false
+            while IFS='|' read -r prefix path; do
+              if [[ "$HEAD_BRANCH" == "$prefix"* && "$changed_file" == "$path" ]]; then
+                file_allowed=true
+                break
+              fi
+            done <<< "$MERGE_RULES"
+            if [[ "$file_allowed" != true ]]; then
+              echo "::error::Refusing to merge unexpected changed file: $changed_file"
+              exit 1
+            fi
+          done <<< "$changed_files"
+
+          gh pr merge "$pr_number" \
+            --repo "$REPOSITORY" \
+            --squash \
+            --delete-branch
+
+          if [[ -n "$POST_MERGE_WORKFLOW" && -n "$POST_MERGE_BRANCH_PREFIX" && "$HEAD_BRANCH" == "$POST_MERGE_BRANCH_PREFIX"* ]]; then
+            merge_sha="$(gh pr view "$pr_number" \
+              --repo "$REPOSITORY" \
+              --json mergeCommit \
+              --jq '.mergeCommit.oid')"
+            base_sha="$(gh api "repos/$REPOSITORY/commits/$merge_sha" \
+              --jq '.parents[0].sha')"
+
+            if [[ -z "$merge_sha" || "$merge_sha" == "null" || -z "$base_sha" || "$base_sha" == "null" ]]; then
+              echo "::error::Could not determine the merged commit range for the follow-up workflow."
+              exit 1
+            fi
+
+            gh workflow run "$POST_MERGE_WORKFLOW" \
+              --repo "$REPOSITORY" \
+              --ref "$BASE_BRANCH" \
+              -f "$POST_MERGE_BASE_INPUT=$base_sha" \
+              -f "$POST_MERGE_HEAD_INPUT=$merge_sha"
+          fi
