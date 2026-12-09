@@ -1,6 +1,7 @@
 name: Update application documentation
 
 on:
+  # The consumer owns the trigger and passes the exact source commit range.
   workflow_call:
     inputs:
       doc_base:
@@ -26,11 +27,13 @@ on:
         required: true
 
 permissions:
+  # Documentation PR creation and validation dispatch need write access.
   actions: write
   contents: write
   pull-requests: write
 
 concurrency:
+  # Serialize runs per consumer repository so documentation updates cannot race.
   group: app-docs-${{ github.repository }}
   cancel-in-progress: false
 
@@ -41,6 +44,7 @@ jobs:
       - name: Check out the repository
         uses: actions/checkout@v7
         with:
+          # Fetch history so both commits supplied by the caller are available.
           ref: ${{ inputs.base_branch }}
           fetch-depth: 0
 
@@ -50,6 +54,7 @@ jobs:
           node-version: 22
 
       - name: Check Copilot token
+        # Fail early with a clear message instead of letting Copilot CLI fail later.
         env:
           COPILOT_GITHUB_TOKEN: ${{ secrets.COPILOT_GITHUB_TOKEN }}
         run: |
@@ -62,6 +67,7 @@ jobs:
         run: npm install --global @github/copilot
 
       - name: Prepare source change
+        # Restrict the documentation context to the requested index.html change.
         env:
           DOC_BASE: ${{ inputs.doc_base }}
           DOC_HEAD: ${{ inputs.doc_head }}
@@ -74,6 +80,7 @@ jobs:
           git diff "$DOC_BASE" "$DOC_HEAD" -- index.html > doc-change.patch
 
       - name: Update README and changelog
+        # The prompt and tool allowlist keep generated edits limited to these docs.
         env:
           COPILOT_GITHUB_TOKEN: ${{ secrets.COPILOT_GITHUB_TOKEN }}
         run: |
@@ -92,6 +99,8 @@ jobs:
             -s
 
       - name: Create documentation pull request
+        # GITHUB_TOKEN-created PRs do not trigger pull_request workflows, so
+        # explicitly dispatch the consumer's workflow_dispatch adapter.
         env:
           GH_TOKEN: ${{ github.token }}
           BASE_BRANCH: ${{ inputs.base_branch }}

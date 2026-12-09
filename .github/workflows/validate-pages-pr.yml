@@ -1,6 +1,7 @@
 name: Validate Pages build
 
 on:
+  # The consumer owns event handling and passes the exact branch and commit to validate.
   workflow_call:
     inputs:
       pr_branch:
@@ -43,6 +44,7 @@ on:
         default: head_sha
 
 permissions:
+  # Untrusted pull request content is built without write permissions.
   contents: read
   pull-requests: read
 
@@ -70,6 +72,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           ref: ${{ steps.pr.outputs.head_sha }}
+          # Do not expose a write-capable checkout token to pull request code.
           persist-credentials: false
 
       - name: Build with the GitHub Pages Jekyll builder
@@ -82,6 +85,7 @@ jobs:
 
   merge:
     needs: build
+    # Keep write access isolated from the build; callers opt in with merge rules.
     if: needs.build.result == 'success' && inputs.merge_rules != ''
     runs-on: ubuntu-latest
     permissions:
@@ -102,6 +106,7 @@ jobs:
           POST_MERGE_HEAD_INPUT: ${{ inputs.post_merge_head_input }}
           REPOSITORY: ${{ github.repository }}
         run: |
+          # Require a matching branch-prefix rule before looking up a PR.
           branch_allowed=false
           while IFS='|' read -r prefix path; do
             [[ -z "$prefix" && -z "$path" ]] && continue
@@ -132,6 +137,7 @@ jobs:
               '.[] | select(.headRefName == $branch and .headRefOid == $sha and .headRepository.nameWithOwner == $repo) | .number' \
             | head -n 1)"
 
+          # Never merge a PR whose branch or head commit changed after validation.
           if [[ -z "$pr_number" ]]; then
             echo "::error::No open same-repository pull request matches the validated commit."
             exit 1
@@ -142,6 +148,7 @@ jobs:
             --json files \
             --jq '.files[].path')"
 
+          # Each changed file must be explicitly allowed for this branch prefix.
           while IFS= read -r changed_file; do
             file_allowed=false
             while IFS='|' read -r prefix path; do
@@ -161,6 +168,8 @@ jobs:
             --squash \
             --delete-branch
 
+          # A token-triggered merge will not start the docs workflow automatically.
+          # Dispatch it with the merge commit and its first parent as the diff range.
           if [[ -n "$POST_MERGE_WORKFLOW" && -n "$POST_MERGE_BRANCH_PREFIX" && "$HEAD_BRANCH" == "$POST_MERGE_BRANCH_PREFIX"* ]]; then
             merge_sha="$(gh pr view "$pr_number" \
               --repo "$REPOSITORY" \
