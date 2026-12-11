@@ -120,3 +120,7 @@ Separately, a `pull_request_target` caller should invoke the same validation wor
 - Grant the caller workflow the permissions needed by the requested operations: `contents: write` and `pull-requests: write` for documentation PRs; additionally `actions: write` when merging or dispatching a follow-up workflow. The reusable workflow scopes write permissions to its merge job where possible.
 - For private consumer repositories, grant the consumer repository read access to this private template repository. In the template repository, use **Settings → Actions → General → Access** to allow reusable workflows to be accessed from the appropriate organization or enterprise repositories. Organization policy may also need to permit sharing private reusable workflows.
 - GitHub Actions must be allowed to create and approve pull requests in the consumer repository for the documentation workflow to open PRs and for the validation workflow to merge them.
+
+## License / Lizenz
+
+See [LICENSE.MD](LICENSE.MD) for the license terms.
